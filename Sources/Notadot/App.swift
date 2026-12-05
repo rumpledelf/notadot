@@ -32,6 +32,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     var sendButton: NSButton!, stopButton: NSButton!, compactButton: NSButton!, notesButton: NSButton!
     var settingsWindow: SettingsWindow?, addSheet: AddProjectSheet?
     var timer: Timer?, renderTimer: Timer?, saveTimer: Timer?
+    var renderedWidth: CGFloat = 0
     var ready = false, busy = false
     var turnID: String?
     var activeThreadID: String?
@@ -271,6 +272,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         // Preserve each span's explicit color instead of AppKit's default blue link styling.
         transcript.linkTextAttributes = [:]
         transcript.autoresizingMask = [.width]; transcript.isVerticallyResizable = true; transcript.textContainer?.widthTracksTextView = true
+        // Bubble widths are measured against the transcript, so re-render when it gets wider or narrower.
+        transcript.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: transcript, queue: .main) { [weak self] _ in
+            guard let self = self, abs(self.transcript.bounds.width - self.renderedWidth) > 1 else { return }
+            self.scheduleRender()
+        }
         let history = NSScrollView(); history.hasVerticalScroller = true; history.documentView = transcript; history.borderType = .noBorder; history.drawsBackground = false
 
         // Notes view sits over the chat; read-only, editing happens in the external editor.
@@ -370,9 +377,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
             let spacing = NSMutableParagraphStyle(); spacing.paragraphSpacingBefore = 14
             switch m.role {
             case "you":
-                // Your messages sit to the right, like a chat, without a bubble the text view can't draw well.
-                let style = NSMutableParagraphStyle(); style.alignment = .right; style.headIndent = 120; style.firstLineHeadIndent = 120; style.paragraphSpacingBefore = 16; style.paragraphSpacing = 2
-                content.append(NSAttributedString(string: m.text + "\n", attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.labelColor, .backgroundColor: NSColor.controlAccentColor.withAlphaComponent(0.10), .paragraphStyle: style]))
+                // Your messages sit to the right in a bubble sized to the text, capped at three quarters of the width.
+                let font = NSFont.systemFont(ofSize: 14), padX: CGFloat = 14, padY: CGFloat = 9
+                let fragmentPadding = transcript.textContainer?.lineFragmentPadding ?? 5
+                let available = (transcript.textContainer?.size.width ?? 600) - 1
+                let maxText = max(120, min(available * 0.75, 560) - 2 * padX - 2 * fragmentPadding)
+                let measured = (m.text as NSString).boundingRect(with: NSSize(width: maxText, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin], attributes: [.font: font]).width
+                let contentWidth = ceil(measured) + 2 * fragmentPadding + 1
+                let bubble = BubbleBlock(); bubble.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16)
+                bubble.setContentWidth(contentWidth, type: .absoluteValueType)
+                bubble.setWidth(padX, type: .absoluteValueType, for: .padding, edge: .minX); bubble.setWidth(padX, type: .absoluteValueType, for: .padding, edge: .maxX)
+                bubble.setWidth(padY, type: .absoluteValueType, for: .padding, edge: .minY); bubble.setWidth(padY, type: .absoluteValueType, for: .padding, edge: .maxY)
+                bubble.setWidth(max(0, available - contentWidth - 2 * padX), type: .absoluteValueType, for: .margin, edge: .minX)
+                bubble.setWidth(16, type: .absoluteValueType, for: .margin, edge: .minY)
+                let style = NSMutableParagraphStyle(); style.textBlocks = [bubble]; style.paragraphSpacing = 4
+                content.append(NSAttributedString(string: m.text + "\n", attributes: [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: style]))
             case "assistant":
                 if m.phase == "commentary" {
                     let key = m.itemID ?? (m.turnID ?? "") + m.text
@@ -402,6 +421,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
                 content.append(NSAttributedString(string: m.text + "\n", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: spacing]))
             }
         }
+        renderedWidth = transcript.bounds.width
         let scroll = transcript.enclosingScrollView
         let nearBottom = scroll.map { $0.contentView.bounds.maxY >= transcript.bounds.maxY - 80 } ?? true
         transcript.textStorage?.setAttributedString(content)

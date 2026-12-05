@@ -26,3 +26,19 @@ final class SurfaceStackView: NSStackView {
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); needsDisplay = true }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
 }
+
+/// A padded, rounded paragraph box. NSTextView's own backgrounds only cover the glyphs,
+/// and NSTextBlock's default background is square, so draw the fill here.
+final class BubbleBlock: NSTextBlock {
+    var radius: CGFloat = 14
+    override func drawBackground(withFrame frameRect: NSRect, in controlView: NSView, characterRange: NSRange, layoutManager: NSLayoutManager) {
+        let left = width(for: .margin, edge: .minX), top = width(for: .margin, edge: .minY)
+        let rect = NSRect(x: frameRect.minX + left, y: frameRect.minY + top,
+                          width: frameRect.width - left - width(for: .margin, edge: .maxX),
+                          height: frameRect.height - top - width(for: .margin, edge: .maxY))
+        controlView.effectiveAppearance.performAsCurrentDrawingAppearance {
+            (backgroundColor ?? .clear).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        }
+    }
+}
