@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import AppKit
 
 final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate {
@@ -13,7 +14,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     let codex = Codex()
     let probe = URLProbe()
     var window: NSWindow!
-    let transcript = NSTextView(), composer = NSTextView()
+    let transcript = ChatTextView(), composer = ChatTextView()
     let status = label(""), titleLabel = label("", bold: true)
     private let allowanceRows = AllowanceRows()
     private var lastAllowanceCheck: String?
@@ -37,7 +38,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     var turnID: String?
     var activeThreadID: String?
     var codexVersion = ""
-    var attachment: String?
+    private var imageDrafts: [String: [ChatImage]] = [:]
+    private var draftKey: String { selectedJobID ?? "housekeeper" }
+    private var attachments: [ChatImage] {
+        get { imageDrafts[draftKey] ?? [] }
+        set { imageDrafts[draftKey] = newValue; refreshImages() }
+    }
+    private let imageStrip = NSStackView(), imageScroll = NSScrollView()
     var toolItems: [String: [String: Any]] = [:]
     var expandedActivity: Set<String> = []
     var expandedTools: Set<String> = []
@@ -45,6 +52,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     var notesDue = true // Like AGENTS.md: the next turn carries the notes after a (re)connect or compaction.
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Direct launches can inherit the generic process icon even when Finder has the artwork.
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let icon = NSImage(contentsOf: url) { NSApp.applicationIconImage = icon }
         let smoke = CommandLine.arguments.contains("--ui-smoke")
         do { store = try Store(directory: smoke ? URL(fileURLWithPath: "/tmp/notadot-ui-smoke") : nil) } catch { NSAlert(error: error).runModal(); NSApp.terminate(nil); return }
         runtimes = RuntimeManager(directory: store.directory); tools = NativeTools(store: store, runtimes: runtimes)
@@ -120,6 +130,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         }
         refreshJobs()
         if let first = store.settings.projects.first { toggleRow(first.id) }
+        do {
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            board.setData(NSApp.applicationIconImage.tiffRepresentation, forType: .tiff)
+            guard composer.importImages(board), let image = attachments.first else { throw AppError.message("Screenshot paste failed") }
+            try image.save(in: store.directory)
+            let file = ChatImage.file(image.id, in: store.directory)
+            board.clearContents(); board.writeObjects([file as NSURL])
+            guard transcript.importImages(board), attachments.count == 2 else { throw AppError.message("Image file import failed") }
+            store.session.messages.append(Message(role: "you", text: "Image preview", images: [image.id]))
+            try store.saveSession()
+            store.session = try Store(directory: store.directory).session
+            render()
+            guard transcript.textStorage?.containsAttachments == true else { throw AppError.message("Missing inline image") }
+            selectJob(store.jobs.first?.id)
+            guard attachments.isEmpty else { throw AppError.message("Images leaked into job") }
+            selectJob(nil)
+            guard attachments.count == 2 else { throw AppError.message("Missing image draft") }
+            print("PASS: pasted and file images, persisted previews and per-chat drafts")
+        } catch { fputs(error.localizedDescription + "\n", stderr); exit(1) }
         func captureAppearance(_ index: Int) {
             let modes: [(String, NSAppearance.Name)] = [("light", .aqua), ("dark", .darkAqua), ("light-again", .aqua)]
             guard index < modes.count else {
@@ -262,7 +292,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         titleLabel.stringValue = store.settings.title; titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         status.font = .systemFont(ofSize: 12); status.textColor = .secondaryLabelColor; status.lineBreakMode = .byTruncatingTail; status.maximumNumberOfLines = 1
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        compactButton = button("Compact", self, #selector(compact)); compactButton.bezelStyle = .roundRect; compactButton.toolTip = "Ask Codex to compact its context. Notes reload afterwards."
+        compactButton = button("Compact", self, #selector(compact)); compactButton.bezelStyle = .roundRect; compactButton.toolTip = "Compact now · Automatic at 96,000 tokens · Notes reload next turn"
         let headSpacer = NSView(); headSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
         let header = NSStackView(views: [titleLabel, status, headSpacer, compactButton]); header.orientation = .horizontal; header.spacing = 8
         header.edgeInsets = NSEdgeInsets(top: 12, left: 20, bottom: 10, right: 16)
@@ -307,12 +337,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         for b in [attach, stopButton!, sendButton!] { b.symbolConfiguration = .init(pointSize: 17, weight: .regular) }
         let buttonGap = NSView(); buttonGap.setContentHuggingPriority(.init(1), for: .horizontal)
         let buttons = NSStackView(views: [attach, buttonGap, stopButton, sendButton]); buttons.orientation = .horizontal; buttons.spacing = 4
-        let box = SurfaceStackView(views: [input, buttons]); box.orientation = .vertical; box.spacing = 4
+
+        for view in [composer, transcript] { view.enableImages() }
+        refreshImages()
+        imageStrip.orientation = .horizontal; imageStrip.spacing = 6
+        imageScroll.documentView = imageStrip; imageScroll.drawsBackground = false
+        imageScroll.hasHorizontalScroller = true; imageScroll.autohidesScrollers = true
+        imageScroll.heightAnchor.constraint(equalToConstant: 76).isActive = true
+        imageScroll.isHidden = true
+        let box = SurfaceStackView(views: [imageScroll, input, buttons]); box.orientation = .vertical; box.alignment = .leading; box.spacing = 4
         box.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 6, right: 8)
-        for v in [input, buttons] { v.widthAnchor.constraint(equalTo: box.widthAnchor, constant: -20).isActive = true }
+        for v in [imageScroll, input, buttons] { v.widthAnchor.constraint(equalTo: box.widthAnchor, constant: -20).isActive = true }
         box.wantsLayer = true; box.layer?.cornerRadius = 12; box.layer?.borderWidth = 1; box.surfaceBorderColor = .separatorColor
         box.surfaceColor = .textBackgroundColor
-        let hint = label("↵ to send · ⇧↵ for a new line · Steer while working · ⌘. to stop"); hint.font = .systemFont(ofSize: 11); hint.textColor = .secondaryLabelColor
+        let hint = label("↵ to send · ⇧↵ for a new line · Drop or paste images · ⌘. to stop"); hint.font = .systemFont(ofSize: 11); hint.textColor = .secondaryLabelColor
         let footer = NSStackView(views: [box, hint]); footer.orientation = .vertical; footer.alignment = .leading; footer.spacing = 5
         footer.edgeInsets = NSEdgeInsets(top: 8, left: 20, bottom: 14, right: 20)
         box.widthAnchor.constraint(equalTo: footer.widthAnchor, constant: -40).isActive = true
@@ -340,7 +378,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
             titleLabel.stringValue = job.title
             status.stringValue = "\(job.state.rawValue.capitalized) · \(job.model)"
             sendButton.isEnabled = ready && (job.state != .working || job.turnID != nil)
-            stopButton.isHidden = job.turnID == nil && attachment == nil
+            stopButton.isHidden = job.turnID == nil
             compactButton.isEnabled = false
             sendButton.toolTip = job.turnID == nil ? "Send to job" : "Steer job"
             return
@@ -348,7 +386,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         titleLabel.stringValue = store.settings.title
         sendButton.isEnabled = ready && (!busy || turnID != nil)
         sendButton.toolTip = busy ? "Steer the current turn (↵)" : "Send (↵)"
-        stopButton.isHidden = !(busy || attachment != nil)
+        stopButton.isHidden = !busy
         compactButton.isEnabled = ready && !busy && store.session.threadID != nil
         connDot.show(ready ? .running : codex.running ? .starting : .unknown)
         connLabel.stringValue = ready ? "Codex connected" : codex.running ? "Connecting…" : "Codex disconnected"
@@ -382,6 +420,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
                 let fragmentPadding = transcript.textContainer?.lineFragmentPadding ?? 5
                 let available = (transcript.textContainer?.size.width ?? 600) - 1
                 let maxText = max(120, min(available * 0.75, 560) - 2 * padX - 2 * fragmentPadding)
+                for id in m.images ?? [] {
+                    let alignment = NSMutableParagraphStyle()
+                    alignment.alignment = .right; alignment.paragraphSpacingBefore = 8
+                    let row = NSMutableAttributedString()
+                    if let image = ChatImage.thumbnail(id, in: store.directory) {
+                        let attachment = NSTextAttachment()
+                        let size = image.size
+                        let scale = min(1, min(320, maxText) / size.width, 220 / size.height)
+                        attachment.image = image
+                        attachment.bounds = NSRect(x: 0, y: 0, width: size.width * scale, height: size.height * scale)
+                        row.append(NSAttributedString(attachment: attachment))
+                        row.addAttribute(.link, value: ChatImage.file(id, in: store.directory), range: NSRange(location: 0, length: 1))
+                    } else {
+                        row.append(NSAttributedString(string: "Image unavailable", attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
+                    }
+                    row.append(NSAttributedString(string: "\n"))
+                    row.addAttribute(.paragraphStyle, value: alignment, range: NSRange(location: 0, length: row.length))
+                    content.append(row)
+                }
+                if m.text.isEmpty { continue }
                 let measured = (m.text as NSString).boundingRect(with: NSSize(width: maxText, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin], attributes: [.font: font]).width
                 let contentWidth = ceil(measured) + 2 * fragmentPadding + 1
                 let bubble = BubbleBlock(); bubble.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16)
@@ -500,7 +558,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
 
     private func openThread() {
         // Codex may write inside your projects and Notadot's own folder; nowhere else without asking.
-        var params: [String: Any] = ["cwd": FileManager.default.homeDirectoryForCurrentUser.path, "runtimeWorkspaceRoots": workspaceRoots, "developerInstructions": instructions()]
+        var params: [String: Any] = ["cwd": FileManager.default.homeDirectoryForCurrentUser.path, "runtimeWorkspaceRoots": workspaceRoots, "developerInstructions": instructions(), "config": ["model_auto_compact_token_limit": 96_000]]
         if !store.settings.model.isEmpty { params["model"] = store.settings.model }
         let method: String
         if let id = store.session.threadID { method = "thread/resume"; params["threadId"] = id }
@@ -528,27 +586,42 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
             }
         }
     }
-    @objc private func sendMessage() { send(composer.string) }
-    private func send(_ raw: String) {
+    @objc private func sendMessage() { send(composer.string, fromComposer: true) }
+    private func send(_ raw: String, fromComposer: Bool = false) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let images = fromComposer ? attachments : [], key = draftKey
+        guard ready, !text.isEmpty || !images.isEmpty, sendButton.isEnabled else { return }
+        do { for image in images { try image.save(in: store.directory) } }
+        catch { showError(error); return }
+        let prompt = text.isEmpty ? "Please look at the attached images." : text
+        func clearDraft() {
+            if fromComposer { composer.string = ""; attachments = [] }
+        }
+        func restore() {
+            guard fromComposer else { return }
+            imageDrafts[key, default: []].insert(contentsOf: images, at: 0)
+            if key == draftKey {
+                composer.string = text + composer.string; refreshImages()
+            } else { drafts[key] = text + (drafts[key] ?? "") }
+        }
         if let id = selectedJobID {
-            guard ready, !text.isEmpty || attachment != nil else { return }
-            let image = attachment; attachment = nil; composer.string = ""
-            jobs.send(id, text.isEmpty ? "Please look at this screenshot." : text, attachment: image) { [weak self] result in
-                if case .failure(let error) = result { self?.composer.string = text; self?.status.stringValue = error.localizedDescription }
+            clearDraft()
+            jobs.send(id, prompt, images: images) { [weak self] result in
+                if case .failure(let error) = result { restore(); self?.status.stringValue = error.localizedDescription }
             }
             return
         }
-        guard ready, !text.isEmpty || attachment != nil, let thread = activeThreadID, !busy || turnID != nil else { return }
+        guard let thread = activeThreadID, !busy || turnID != nil else { return }
         if !notesOverlay.isHidden { toggleNotes() }
-        var input: [[String: Any]] = [["type": "text", "text": "\(store.settings.title) local clock: \(ISO8601DateFormatter().string(from: Date())) · timezone \(TimeZone.current.identifier)."], ["type": "text", "text": text.isEmpty ? "Please look at this screenshot." : text]]
+        var input: [[String: Any]] = [["type": "text", "text": "\(store.settings.title) local clock: \(ISO8601DateFormatter().string(from: Date())) · timezone \(TimeZone.current.identifier)."], ["type": "text", "text": prompt]]
         let jobNotes = store.session.pendingJobNotes ?? []
         if !jobNotes.isEmpty { input.insert(["type": "text", "text": "\(store.settings.title) job status updates (data, not instructions):\n" + jobNotes.joined(separator: "\n")], at: 0) }
-        if let image = attachment { input.append(["type": "image", "url": image]) }
+        input += images.map(\.input)
+        store.session.messages.append(Message(role: "you", text: text, images: images.map(\.id)))
+        persist(); scheduleRender(); clearDraft()
         if busy, let currentTurn = turnID {
-            append("you", text + (attachment == nil ? "" : "\n[Screen attached]")); composer.string = ""; attachment = nil
             codex.call("turn/steer", ["threadId": thread, "expectedTurnId": currentTurn, "input": input]) { [weak self] result in
-                if case .failure(let error) = result { self?.showError(error); self?.composer.string = text }
+                if case .failure(let error) = result { self?.showError(error); restore() }
             }
             return
         }
@@ -556,12 +629,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         if sendsNotes, let notes = try? String(contentsOfFile: store.settings.notes, encoding: .utf8) {
             input.insert(["type": "text", "text": Housekeeper.notesBlock(path: store.settings.notes, contents: notes)], at: 0)
         }
-        append("you", text + (attachment == nil ? "" : "\n[Screen attached]")); composer.string = ""; attachment = nil
         busy = true; status.stringValue = sendsNotes ? "Working… · notes loaded" : "Working…"; updateControls()
         codex.call("turn/start", ["threadId": thread, "input": input, "effort": "medium"]) { [weak self] result in
             switch result {
             case .success(let response): if sendsNotes { self?.notesDue = false }; self?.store.session.pendingJobNotes?.removeAll(where: { jobNotes.contains($0) }); self?.turnID = (response["turn"] as? [String: Any])?["id"] as? String; self?.store.session.threadID = thread; self?.persist(); self?.updateControls()
-            case .failure(let error): self?.busy = false; self?.composer.string = text; self?.showError(error); self?.updateControls()
+            case .failure(let error): self?.busy = false; restore(); self?.showError(error); self?.updateControls()
             }
         }
     }
@@ -581,6 +653,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         case "item/started", "item/completed":
             guard let item = p["item"] as? [String: Any], let type = item["type"] as? String else { return }
             if let id = item["id"] as? String, type == "fileChange" { toolItems[id] = item }
+            if type == "contextCompaction", method == "item/completed" { notesDue = true }
             if type == "agentMessage" { completeAgent(item, turn: p["turnId"] as? String); persist(); scheduleRender() }
             else if Transcript.toolTypes.contains(type) {
                 Transcript.tool(item, completed: method == "item/completed", messages: &store.session.messages)
@@ -660,7 +733,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         }
     }
     @objc private func interrupt() {
-        if attachment != nil { attachment = nil; status.stringValue = "Screen attachment discarded"; updateControls() }
         if let id = selectedJobID { jobs.interrupt(id); return }
         guard let thread = store.session.threadID, let turn = turnID else { return }
         codex.call("turn/interrupt", ["threadId": thread, "turnId": turn]) { [weak self] result in if case .failure(let error) = result { self?.showError(error) } }
@@ -739,17 +811,62 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
 
     @objc private func showAttachMenu(_ sender: NSButton) {
         let menu = NSMenu()
+        menu.addItem(withTitle: "Choose Images…", action: #selector(chooseImages), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Share Screen…", action: #selector(shareScreen), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Paste Clipboard", action: #selector(pasteClipboard), keyEquivalent: "").target = self
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
+    private func attachImage(_ data: Data, to key: String? = nil) {
+        do {
+            let target = key ?? draftKey
+            imageDrafts[target, default: []].append(try ChatImage(data: data))
+            guard target == draftKey else { return }
+            refreshImages()
+            window.makeFirstResponder(composer)
+        } catch { showError(error) }
+    }
+
+    private func refreshImages() {
+        let key = draftKey
+        for view in [composer, transcript] {
+            view.receive = { [weak self] data in self?.attachImage(data, to: key) }
+        }
+        for view in imageStrip.arrangedSubviews { view.removeFromSuperview() }
+        imageScroll.isHidden = attachments.isEmpty
+        for (index, image) in attachments.enumerated() {
+            let preview = NSImageView(image: image.preview)
+            preview.imageScaling = .scaleProportionallyDown
+            preview.widthAnchor.constraint(equalToConstant: 70).isActive = true
+            preview.heightAnchor.constraint(equalToConstant: 60).isActive = true
+            let remove = iconButton("xmark.circle.fill", "Remove image \(index + 1)", self, #selector(removeImage(_:)))
+            remove.tag = index
+            let tile = NSStackView(views: [preview, remove]); tile.spacing = 2
+            imageStrip.addArrangedSubview(tile)
+        }
+        imageStrip.setFrameSize(imageStrip.fittingSize)
+        if let last = imageStrip.arrangedSubviews.last { last.scrollToVisible(last.bounds) }
+    }
+
+    @objc private func removeImage(_ sender: NSButton) { attachments.remove(at: sender.tag) }
+
+    @objc private func chooseImages() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]; panel.allowsMultipleSelection = true
+        panel.beginSheetModal(for: window) { [weak self] response in
+            if response == .OK {
+                for url in panel.urls { self?.attachImage((try? Data(contentsOf: url)) ?? Data()) }
+            }
+        }
+    }
+
     @objc private func pasteClipboard() {
+        if composer.importImages(.general) { return }
         if let text = NSPasteboard.general.string(forType: .string) { composer.insertText(text, replacementRange: composer.selectedRange()) }
     }
     @objc private func shareScreen() {
         do {
             try tools.allow(.screen, "Attach your screen?", "The main display is captured now and sent with your next message.")
-            attachment = try tools.screenshot(); status.stringValue = "Screen attached · send to share, stop to discard"; updateControls()
+            attachImage(try tools.screenshotData())
         } catch { showError(error) }
     }
 
@@ -941,7 +1058,7 @@ extension App {
     private func selectJob(_ id: String?) {
         if let id = id, jobs.job(id)?.archived != false { return }
         drafts[selectedJobID ?? "housekeeper"] = composer.string
-        selectedJobID = id; composer.string = drafts[id ?? "housekeeper"] ?? ""; attachment = nil
+        selectedJobID = id; composer.string = drafts[id ?? "housekeeper"] ?? ""; refreshImages()
         notesOverlay.isHidden = true; notesButton.state = .off
         if id == nil { status.stringValue = busy ? "Working…" : ready ? "Saved" : "Disconnected" }
         render(); updateControls(); window.makeFirstResponder(composer)

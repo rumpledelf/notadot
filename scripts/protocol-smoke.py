@@ -63,7 +63,7 @@ stream_max_retries = 0
     client = Client(home)
     try:
         response = client.call("thread/start", {
-            "cwd": str(home), "runtimeWorkspaceRoots": [str(home)],
+            "cwd": str(home), "runtimeWorkspaceRoots": [str(home)], "config": {"model_auto_compact_token_limit": 96000},
             "dynamicTools": [{"type": "function", "name": "notadot",
                               "description": "Local app tool", "inputSchema": {
                                   "type": "object", "properties": {"action": {"type": "string"}},
@@ -97,6 +97,7 @@ stream_max_retries = 0
     try:
         response = client.call("thread/resume", {"threadId": thread, "cwd": str(home),
                               "runtimeWorkspaceRoots": [str(home)],
+                              "config": {"model_auto_compact_token_limit": 96000},
                               "developerInstructions": "Persistent housekeeping assistant"})
         assert response["thread"]["id"] == thread
         print("PASS: thread resumes after app-server process restart")

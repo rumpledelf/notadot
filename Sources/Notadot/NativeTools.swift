@@ -42,7 +42,7 @@ final class NativeTools {
             else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string); result = "Clipboard updated." }
         case "screen_view":
             try allow(.screen, "Let Codex see your screen?", "A screenshot of the main display is sent to the model for this request.")
-            return [["type": "inputImage", "imageUrl": try screenshot()]]
+            return [["type": "inputImage", "imageUrl": "data:image/png;base64," + (try screenshotData()).base64EncodedString()]]
         case "projects_list":
             let rows: [[String: Any]] = store.settings.projects.map { ["name": $0.name, "path": $0.path, "port": $0.port, "runs": $0.start, "open": $0.openURL?.absoluteString ?? "", "status": runtimes.status($0).text] }
             let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted, .sortedKeys]); result = String(data: data, encoding: .utf8) ?? "[]"
@@ -70,12 +70,12 @@ final class NativeTools {
         default: throw AppError.message("User declined.")
         }
     }
-    func screenshot() throws -> String {
+    func screenshotData() throws -> Data {
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
             throw AppError.message("Allow \(store.settings.title) in System Preferences → Security & Privacy → Privacy → Screen Recording, then quit and reopen the app.")
         }
         guard let image = CGDisplayCreateImage(CGMainDisplayID()), let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw AppError.message("Screen capture failed.") }
-        return "data:image/png;base64," + data.base64EncodedString()
+        return data
     }
 }

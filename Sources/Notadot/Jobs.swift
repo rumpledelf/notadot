@@ -123,18 +123,18 @@ final class Jobs {
             } catch { self.fail(id, error); done(.failure(error)) }
         }
     }
-    func send(_ id: String, _ text: String, attachment: String? = nil, done: @escaping (Result<Void, Error>) -> Void) {
+    func send(_ id: String, _ text: String, images: [ChatImage] = [], done: @escaping (Result<Void, Error>) -> Void) {
         load(id) { [weak self] result in
             guard let self = self else { return }
             do { try result.get() } catch { done(.failure(error)); return }
             guard let i = self.index(id), let thread = self.liveThreads[id] ?? self.store.jobs[i].threadID else { done(.failure(AppError.message("Job could not be loaded."))); return }
             var input: [[String: Any]] = [["type": "text", "text": text]]
-            if let attachment = attachment { input.append(["type": "image", "url": attachment]) }
+            input += images.map(\.input)
             var params: [String: Any] = ["threadId": thread, "input": input]
             let steer = self.store.jobs[i].turnID != nil
             if !steer { params["effort"] = "medium" }
             if let turn = self.store.jobs[i].turnID { params["expectedTurnId"] = turn }
-            self.store.jobs[i].messages.append(Message(role: "you", text: text)); self.store.jobs[i].state = .working; self.save()
+            self.store.jobs[i].messages.append(Message(role: "you", text: text, images: images.map(\.id))); self.store.jobs[i].state = .working; self.save()
             self.codex.call(steer ? "turn/steer" : "turn/start", params) { result in
                 do {
                     let response = try result.get()
