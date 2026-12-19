@@ -17,14 +17,14 @@ struct Job: Codable {
 }
 
 final class Jobs {
-    let store: Store, codex: Codex
+    let store: Store, codex: AgentClient
     var changed: (() -> Void)?
     var report: ((Job, String) -> Void)?
     var persistenceError: ((Error) -> Void)?
     private var loaded = Set<String>()
     private var loading = Set<String>()
     private var liveThreads: [String: String] = [:]
-    init(store: Store, codex: Codex) { self.store = store; self.codex = codex }
+    init(store: Store, codex: AgentClient) { self.store = store; self.codex = codex }
     var hasWorking: Bool { store.jobs.contains { $0.state == .working || $0.turnID != nil } }
     func job(_ id: String) -> Job? { store.jobs.first { $0.id == id || $0.threadID == id || liveThreads[$0.id] == id } }
     private func index(_ id: String) -> Int? { store.jobs.firstIndex { $0.id == id } }
@@ -39,111 +39,6 @@ final class Jobs {
             return url.path == root || url.path.hasPrefix(root + "/")
         }) else { throw AppError.message("Choose one of your configured project folders, or a folder inside it.") }
         return url.path
-    }
-    func perform(_ args: [String: Any], completion: @escaping (Result<[[String: Any]], Error>) -> Void) {
-        func answer(_ text: String) { completion(.success([["type": "inputText", "text": text]])) }
-        do {
-            switch args["action"] as? String ?? "" {
-            case "job_start":
-                let title = (args["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let task = (args["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let folder = try Self.folder(args["folder"] as? String ?? "", projects: store.settings.projects)
-                guard !title.isEmpty, !task.isEmpty else { throw AppError.message("Provide a job title and task.") }
-                let model = store.settings.jobsModel
-                guard !model.isEmpty else { throw AppError.message("Choose a Jobs model in Settings first.") }
-                codex.call("model/list", [:]) { [weak self] result in
-                    guard let self = self else { return }
-                    do {
-                        let catalog = try result.get()["data"] as? [[String: Any]] ?? []
-                        guard catalog.contains(where: { ($0["model"] as? String ?? $0["id"] as? String) == model }) else { throw AppError.message("The selected Jobs model is unavailable. Choose it again in Settings.") }
-                        let alert = NSAlert(); alert.messageText = "Start job ‘\(title)’?"
-                        alert.informativeText = "Folder: \(folder)\nModel: \(model)\n\n\(task)"
-                        let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 220)); view.string = alert.informativeText; view.isEditable = false; view.font = .systemFont(ofSize: 13)
-                        let scroll = NSScrollView(frame: view.frame); scroll.hasVerticalScroller = true; scroll.documentView = view
-                        alert.informativeText = "Review the job before it uses the selected model."; alert.accessoryView = scroll
-                        alert.addButton(withTitle: "Allow Once"); alert.addButton(withTitle: "Don't Allow")
-                        guard alert.runModal() == .alertFirstButtonReturn else { throw AppError.message("User declined the job.") }
-                        let job = Job(title: title, folder: folder, model: model, task: task)
-                        self.store.jobs.append(job); self.save()
-                        self.send(job.id, task) { result in
-                            switch result { case .success: answer("Job started: \(job.id) · \(title)"); case .failure(let error): completion(.failure(error)) }
-                        }
-                    } catch { completion(.failure(error)) }
-                }
-            case "job_list":
-                let rows: [[String: Any]] = store.jobs.filter { !$0.archived }.map { ["id": $0.id, "title": $0.title, "folder": $0.folder, "model": $0.model, "status": $0.state.rawValue, "started": ISO8601DateFormatter().string(from: $0.started)] }
-                answer(String(data: try JSONSerialization.data(withJSONObject: rows), encoding: .utf8) ?? "[]")
-            case "job_result", "job_message":
-                let name = args["job"] as? String ?? ""
-                let matches = store.jobs.filter { $0.id == name || $0.title == name }
-                guard matches.count == 1, let job = matches.first else { throw AppError.message("Use a unique job ID from job_list.") }
-                if args["action"] as? String == "job_result" { answer("\(job.title) · \(job.state.rawValue)\n" + job.latestReply); return }
-                let text = args["text"] as? String ?? ""
-                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppError.message("Provide follow-up text.") }
-                guard !job.archived else { throw AppError.message("That job is archived.") }
-                send(job.id, text) { result in switch result { case .success: answer("Message sent to \(job.title)."); case .failure(let error): completion(.failure(error)) } }
-            default: throw AppError.message("Unknown job action.")
-            }
-        } catch { completion(.failure(error)) }
-    }
-    func resumeAll() {
-        for job in store.jobs where !job.archived {
-            if job.threadID != nil { load(job.id) { _ in } }
-            else if let i = index(job.id) { store.jobs[i].state = .failed; store.jobs[i].turnID = nil }
-        }
-        save()
-    }
-    private func load(_ id: String, done: @escaping (Result<Void, Error>) -> Void) {
-        guard let job = job(id), !loading.contains(id) else { done(.failure(AppError.message("Job is reconnecting; try again shortly."))); return }
-        if loaded.contains(id) { done(.success(())); return }
-        loading.insert(id)
-        var params: [String: Any] = ["cwd": job.folder, "runtimeWorkspaceRoots": [job.folder], "model": job.model, "sandbox": "workspace-write", "approvalPolicy": "on-request", "approvalsReviewer": "user", "developerInstructions": "Work on the user's approved job in this project. Ask the user when a decision or approval is needed. When waiting for feedback, use request_user_input so the app knows you are waiting. Do not launch more jobs, access reminders/email, or act as the housekeeper."]
-        let method: String
-        if let thread = job.threadID { params["threadId"] = thread; method = "thread/resume" }
-        else {
-            method = "thread/start"; params["dynamicTools"] = [[String: Any]]()
-            params["config"] = ["features.multi_agent": false, "apps._default.enabled": false]
-        }
-        codex.call(method, params) { [weak self] result in
-            guard let self = self, let i = self.index(id) else { return }; self.loading.remove(id)
-            do {
-                let result = try result.get()
-                guard let thread = result["thread"] as? [String: Any], let threadID = thread["id"] as? String else { throw AppError.message("Codex returned no job thread ID.") }
-                self.liveThreads[id] = threadID; self.store.jobs[i].turnID = nil
-                var active = false
-                for turn in thread["turns"] as? [[String: Any]] ?? [] {
-                    for item in turn["items"] as? [[String: Any]] ?? [] {
-                        if item["type"] as? String == "agentMessage" { Transcript.item(item, turn: turn["id"] as? String, messages: &self.store.jobs[i].messages) }
-                        else { Transcript.tool(item, completed: item["status"] as? String != "inProgress", messages: &self.store.jobs[i].messages) }
-                    }
-                    if turn["status"] as? String == "inProgress" { active = true; self.store.jobs[i].turnID = turn["id"] as? String }
-                }
-                if !active && self.store.jobs[i].state == .working { self.store.jobs[i].state = .waiting }
-                self.loaded.insert(id); self.save(); done(.success(()))
-            } catch { self.fail(id, error); done(.failure(error)) }
-        }
-    }
-    func send(_ id: String, _ text: String, images: [ChatImage] = [], done: @escaping (Result<Void, Error>) -> Void) {
-        load(id) { [weak self] result in
-            guard let self = self else { return }
-            do { try result.get() } catch { done(.failure(error)); return }
-            guard let i = self.index(id), let thread = self.liveThreads[id] ?? self.store.jobs[i].threadID else { done(.failure(AppError.message("Job could not be loaded."))); return }
-            var input: [[String: Any]] = [["type": "text", "text": text]]
-            input += images.map(\.input)
-            var params: [String: Any] = ["threadId": thread, "input": input]
-            let steer = self.store.jobs[i].turnID != nil
-            if !steer { params["effort"] = "medium" }
-            if let turn = self.store.jobs[i].turnID { params["expectedTurnId"] = turn }
-            self.store.jobs[i].messages.append(Message(role: "you", text: text, images: images.map(\.id))); self.store.jobs[i].state = .working; self.save()
-            self.codex.call(steer ? "turn/steer" : "turn/start", params) { result in
-                do {
-                    let response = try result.get()
-                    self.store.jobs[i].threadID = thread
-                    if let turn = response["turn"] as? [String: Any] { self.store.jobs[i].turnID = turn["id"] as? String }
-                    self.save(); done(.success(()))
-                } catch { self.fail(id, error); done(.failure(error)) }
-            }
-        }
     }
     func event(_ method: String, _ params: [String: Any]) -> Bool {
         guard let thread = params["threadId"] as? String, let i = store.jobs.firstIndex(where: { $0.threadID == thread || liveThreads[$0.id] == thread }) else { return false }
@@ -175,10 +70,6 @@ final class Jobs {
     func archive(_ id: String) throws {
         guard let i = index(id), store.jobs[i].turnID == nil, store.jobs[i].state != .working else { throw AppError.message("Stop the job before archiving it.") }
         store.jobs[i].archived = true; try store.saveJobs(); changed?()
-    }
-    func interrupt(_ id: String) {
-        guard let job = job(id), let thread = job.threadID, let turn = job.turnID else { return }
-        codex.call("turn/interrupt", ["threadId": thread, "turnId": turn]) { [weak self] result in if case .failure(let error) = result { self?.fail(id, error) } }
     }
     func disconnected() {
         loaded.removeAll(); loading.removeAll(); liveThreads.removeAll()

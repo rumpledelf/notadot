@@ -35,11 +35,21 @@ struct Settings: Codable {
     var notes = ""
     var editor = "" // macOS application name; empty uses the default Markdown application.
     var codex = "" // Empty finds codex at launch, so updates and reinstalls that move it need no setting change.
+    var provider: Provider = .gemini
+    var providerModels: [String: String] = [:]
+    var providerJobsModels: [String: String] = [:]
     var model = ""
     var jobsModel = ""
+    var compactionLimits: [String: Int] = [:]
+    var showCodexUsage = true
     var screenEnabled = false
     var clipboardEnabled = false
     var projects: [Project] = []
+    func compactionKey(for model: String) -> String { provider.rawValue + ":" + model }
+    func compactionLimit(for model: String) -> Int { max(1, compactionLimits[compactionKey(for: model)] ?? 96_000) }
+    var displaysCodexUsage: Bool { provider == .codex && showCodexUsage }
+    var activeModel: String { provider == .codex ? model : providerModels[provider.rawValue] ?? "" }
+    var activeJobsModel: String { provider == .codex ? jobsModel : providerJobsModels[provider.rawValue] ?? "" }
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -48,8 +58,13 @@ struct Settings: Codable {
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? d.notes
         editor = try c.decodeIfPresent(String.self, forKey: .editor) ?? d.editor
         codex = try c.decodeIfPresent(String.self, forKey: .codex) ?? d.codex
+        provider = try c.decodeIfPresent(Provider.self, forKey: .provider) ?? .codex
+        providerModels = try c.decodeIfPresent([String: String].self, forKey: .providerModels) ?? [:]
+        providerJobsModels = try c.decodeIfPresent([String: String].self, forKey: .providerJobsModels) ?? [:]
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? d.model
         jobsModel = try c.decodeIfPresent(String.self, forKey: .jobsModel) ?? d.jobsModel
+        compactionLimits = try c.decodeIfPresent([String: Int].self, forKey: .compactionLimits) ?? [:]
+        showCodexUsage = try c.decodeIfPresent(Bool.self, forKey: .showCodexUsage) ?? d.showCodexUsage
         screenEnabled = try c.decodeIfPresent(Bool.self, forKey: .screenEnabled) ?? d.screenEnabled
         clipboardEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardEnabled) ?? d.clipboardEnabled
         projects = try c.decodeIfPresent([Project].self, forKey: .projects) ?? d.projects
@@ -83,10 +98,10 @@ final class Store {
         self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Notadot")
         try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
         let settingsURL = self.directory.appendingPathComponent("settings.json")
-        let sessionURL = self.directory.appendingPathComponent("session.json")
         settings = FileManager.default.fileExists(atPath: settingsURL.path) ? try JSONDecoder().decode(Settings.self, from: Data(contentsOf: settingsURL)) : Settings()
+        let sessionURL = self.directory.appendingPathComponent(Self.sessionFile(settings.provider))
         session = FileManager.default.fileExists(atPath: sessionURL.path) ? try JSONDecoder().decode(Session.self, from: Data(contentsOf: sessionURL)) : Session()
-        let jobsURL = self.directory.appendingPathComponent("jobs.json")
+        let jobsURL = self.directory.appendingPathComponent(Self.jobsFile(settings.provider))
         jobs = FileManager.default.fileExists(atPath: jobsURL.path) ? try JSONDecoder().decode([Job].self, from: Data(contentsOf: jobsURL)) : []
         // Earlier builds saved this default explicitly; treat it as "find codex" so it follows reinstalls.
         if settings.codex == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/codex").path { settings.codex = "" }
@@ -96,9 +111,21 @@ final class Store {
         }
         try saveSettings()
     }
+    static func sessionFile(_ provider: Provider) -> String { provider == .codex ? "session.json" : "session-" + provider.rawValue + ".json" }
+    static func jobsFile(_ provider: Provider) -> String { provider == .codex ? "jobs.json" : "jobs-" + provider.rawValue + ".json" }
+    func switchProvider(to settings: Settings) throws {
+        let sessionURL = directory.appendingPathComponent(Self.sessionFile(settings.provider))
+        let jobsURL = directory.appendingPathComponent(Self.jobsFile(settings.provider))
+        let nextSession = FileManager.default.fileExists(atPath: sessionURL.path) ? try JSONDecoder().decode(Session.self, from: Data(contentsOf: sessionURL)) : Session()
+        let nextJobs = FileManager.default.fileExists(atPath: jobsURL.path) ? try JSONDecoder().decode([Job].self, from: Data(contentsOf: jobsURL)) : []
+        try saveSession(); try saveJobs()
+        let old = self.settings; self.settings = settings
+        do { try saveSettings() } catch { self.settings = old; throw error }
+        session = nextSession; jobs = nextJobs
+    }
     func saveSettings() throws { try write(settings, "settings.json") }
-    func saveSession() throws { try write(session, "session.json") }
-    func saveJobs() throws { try write(jobs, "jobs.json") }
+    func saveSession() throws { try write(session, Self.sessionFile(settings.provider)) }
+    func saveJobs() throws { try write(jobs, Self.jobsFile(settings.provider)) }
     private func write<T: Encodable>(_ value: T, _ filename: String) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(value).write(to: directory.appendingPathComponent(filename), options: .atomic)
@@ -106,7 +133,7 @@ final class Store {
     func validate(_ s: Settings) throws {
         guard !s.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AppError.message("Give the assistant a name.") }
         guard s.notes.hasPrefix("/"), FileManager.default.fileExists(atPath: URL(fileURLWithPath: s.notes).deletingLastPathComponent().path) else { throw AppError.message("Notes need an absolute path in an existing folder.") }
-        guard Self.codexPath(s.codex) != nil else { throw AppError.message(s.codex.isEmpty ? "Codex was not found. Install it, or choose it." : "Codex executable was not found at that path.") }
+        guard s.provider != .codex || Self.codexPath(s.codex) != nil else { throw AppError.message(s.codex.isEmpty ? "Codex was not found. Install it, or choose it." : "Codex executable was not found at that path.") }
         try Self.validate(projects: s.projects)
     }
     static func validate(projects: [Project]) throws {

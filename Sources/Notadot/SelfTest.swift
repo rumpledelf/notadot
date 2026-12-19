@@ -27,6 +27,7 @@ func selfTest() throws {
     try check((webLink.attribute(.link, at: 0, effectiveRange: nil) as? URL)?.absoluteString == "https://example.com/path?q=notes#section", "Web links retain their URL and browser behavior")
     let codeLink = Markdown.render("`[Notes](/tmp/notes.md)`")
     try check(codeLink.attribute(.link, at: 0, effectiveRange: nil) == nil, "Inline code is not turned into a clickable file link")
+    try apiSelfTest(directory: directory.appendingPathComponent("api-tests"))
     let store = try Store(directory: directory)
     store.settings.title = "Housekeeping"
     store.session.threadID = "test-thread"; store.session.messages = [Message(role: "you", text: "Keep this across a reboot")]
@@ -94,7 +95,7 @@ func selfTest() throws {
     let escape = child.appendingPathComponent("escape"); try FileManager.default.createSymbolicLink(at: escape, withDestinationURL: sibling)
     do { _ = try Jobs.folder(escape.path, projects: [jobProject]); throw AppError.message("FAIL: symlink escape accepted") }
     catch AppError.message(let text) where text.contains("configured") { print("PASS: Job folders cannot escape through symlinks") }
-    let jobs = Jobs(store: restored, codex: Codex())
+    let jobs = Jobs(store: restored, codex: AgentClient())
     var job = Job(title: "Fixture", folder: projectFolder.path, model: "fixture-model", task: "Local test")
     job.threadID = "job-thread"; restored.jobs = [job]
     try check(jobs.event("item/agentMessage/delta", ["threadId": "another-thread", "itemId": "reply", "delta": "wrong"]) == false, "Job routing ignores unrelated threads")

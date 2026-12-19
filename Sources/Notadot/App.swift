@@ -11,12 +11,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     var selectedJobID: String?
     var drafts: [String: String] = [:]
     var injectingJobNotes = false
-    let codex = Codex()
+    let codex = AgentClient()
     let probe = URLProbe()
     var window: NSWindow!
     let transcript = ChatTextView(), composer = ChatTextView()
     let status = label(""), titleLabel = label("", bold: true)
     private let allowanceRows = AllowanceRows()
+    private var allowanceCard: NSView?
+    private var allowanceGeneration = 0
     private var lastAllowanceCheck: String?
     private let allowance = label("Allowance unchecked")
     private var allowanceTimer: Timer?
@@ -59,10 +61,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         do { store = try Store(directory: smoke ? URL(fileURLWithPath: "/tmp/notadot-ui-smoke") : nil) } catch { NSAlert(error: error).runModal(); NSApp.terminate(nil); return }
         runtimes = RuntimeManager(directory: store.directory); tools = NativeTools(store: store, runtimes: runtimes)
         jobs = Jobs(store: store, codex: codex)
+        jobs.disconnected()
         jobs.changed = { [weak self] in self?.refreshJobs(); self?.scheduleRender(); self?.updateControls() }
         jobs.persistenceError = { [weak self] error in self?.showError(error) }
-        jobs.report = { [weak self] job, state in self?.reportJob(job, state) }
-        tools.jobAction = { [weak self] args, done in self?.jobs.perform(args, completion: done) }
         notifications.openJob = { [weak self] id in self?.selectJob(id); self?.window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
         buildMenu(); buildWindow()
         tools.changed = { [weak self] in self?.refreshProjects() }
@@ -237,7 +238,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         let projectScroll = NSScrollView(); projectScroll.hasVerticalScroller = true; projectScroll.drawsBackground = false
         let projectDoc = FlippedView(); projectDoc.translatesAutoresizingMaskIntoConstraints = false; projectScroll.documentView = projectDoc
         jobsList.orientation = .vertical; jobsList.alignment = .leading; jobsList.spacing = 4
-        let jobsHeading = label("JOBS", bold: true); jobsHeading.font = .systemFont(ofSize: 11, weight: .semibold); jobsHeading.textColor = .secondaryLabelColor
+        let jobsHeading = label("PAST JOBS", bold: true); jobsHeading.font = .systemFont(ofSize: 11, weight: .semibold); jobsHeading.textColor = .secondaryLabelColor
         jobsBox.setViews([jobsHeading, button("Housekeeper chat", self, #selector(showHousekeeper)), jobsList], in: .leading)
         jobsBox.orientation = .vertical; jobsBox.alignment = .leading; jobsBox.spacing = 8; jobsBox.isHidden = true
         let lists = column([projectList, jobsBox]); lists.translatesAutoresizingMaskIntoConstraints = false; projectDoc.addSubview(lists)
@@ -266,6 +267,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         allowance.font = .systemFont(ofSize: 11)
         let usageRow = NSStackView(views: [allowance, iconButton("arrow.clockwise", "Refresh allowance", self, #selector(refreshAllowance))])
         let usageCard = SurfaceStackView(views: [allowanceRows, usageRow])
+        allowanceCard = usageCard
+        usageCard.isHidden = !store.settings.displaysCodexUsage
         usageCard.orientation = .vertical
         usageCard.alignment = .leading
         usageCard.spacing = 6
@@ -292,7 +295,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         titleLabel.stringValue = store.settings.title; titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         status.font = .systemFont(ofSize: 12); status.textColor = .secondaryLabelColor; status.lineBreakMode = .byTruncatingTail; status.maximumNumberOfLines = 1
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        compactButton = button("Compact", self, #selector(compact)); compactButton.bezelStyle = .roundRect; compactButton.toolTip = "Compact now · Automatic at 96,000 tokens · Notes reload next turn"
+        compactButton = button("Compact", self, #selector(compact)); compactButton.bezelStyle = .roundRect; compactButton.toolTip = "Summarize older context. Set the automatic threshold per model in Settings."
         let headSpacer = NSView(); headSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
         let header = NSStackView(views: [titleLabel, status, headSpacer, compactButton]); header.orientation = .horizontal; header.spacing = 8
         header.edgeInsets = NSEdgeInsets(top: 12, left: 20, bottom: 10, right: 16)
@@ -374,13 +377,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         sendMessage(); return true
     }
     private func updateControls() {
+        composer.isEditable = selectedJobID == nil
         if let id = selectedJobID, let job = jobs.job(id) {
             titleLabel.stringValue = job.title
-            status.stringValue = "\(job.state.rawValue.capitalized) · \(job.model)"
-            sendButton.isEnabled = ready && (job.state != .working || job.turnID != nil)
-            stopButton.isHidden = job.turnID == nil
+            status.stringValue = "Past job · read-only · \(job.model)"
+            sendButton.isEnabled = false
+            stopButton.isHidden = true
             compactButton.isEnabled = false
-            sendButton.toolTip = job.turnID == nil ? "Send to job" : "Steer job"
+            sendButton.toolTip = "Past job transcripts are read-only"
             return
         }
         titleLabel.stringValue = store.settings.title
@@ -389,8 +393,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         stopButton.isHidden = !busy
         compactButton.isEnabled = ready && !busy && store.session.threadID != nil
         connDot.show(ready ? .running : codex.running ? .starting : .unknown)
-        connLabel.stringValue = ready ? "Codex connected" : codex.running ? "Connecting…" : "Codex disconnected"
-        versionLabel.stringValue = codexVersion.isEmpty ? "codex" : codexVersion
+        connLabel.stringValue = ready ? "\(store.settings.provider.title) connected" : codex.running ? "Connecting…" : "Disconnected"
+        versionLabel.stringValue = codexVersion.isEmpty ? store.settings.provider.title : codexVersion
     }
 
     // MARK: Transcript
@@ -508,32 +512,43 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     }
     private var workspaceRoots: [String] { Array(Set(store.settings.projects.map(\.path) + [store.directory.path])).sorted() }
     private func connect() {
-        ready = false; updateControls(); status.stringValue = "Connecting to Codex…"
+        configureAllowance(refresh: false)
+        ready = false; updateControls(); status.stringValue = "Connecting to \(store.settings.provider.title)…"
         do {
-            guard let path = Store.codexPath(store.settings.codex) else { throw AppError.message(store.settings.codex.isEmpty ? "Codex was not found. Install it, or choose it in Settings." : "Codex was not found at \(store.settings.codex). Set Codex to Automatic in Settings.") }
-            // Codex updates often; showing the version makes a behaviour change easy to connect to an update.
-            codexVersion = RuntimeManager.command(path, ["--version"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            try codex.start(path: path, cwd: FileManager.default.homeDirectoryForCurrentUser.path, title: store.settings.title) { [weak self] result in
+            codexVersion = store.settings.provider.title
+            try codex.start(store: store) { [weak self] result in
                 guard let self = self else { return }
                 switch result {
                 case .failure(let error): self.showError(error)
                 case .success:
-                    self.refreshAllowance()
-                    self.allowanceTimer?.invalidate()
-                    self.allowanceTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-                        if self?.codex.running == true { self?.refreshAllowance() }
-                    }
+                    self.configureAllowance(refresh: true)
                     self.openThread()
                 }
             }
             updateControls()
         } catch { showError(error); updateControls() }
     }
+    private func configureAllowance(refresh: Bool) {
+        allowanceGeneration += 1; readingAllowance = false
+        allowanceTimer?.invalidate(); allowanceTimer = nil
+        allowanceCard?.isHidden = !store.settings.displaysCodexUsage
+        _ = allowanceRows.update([:])
+        lastAllowanceCheck = nil; allowanceHistory.removeAll()
+        allowance.stringValue = "Allowance unchecked"; allowance.toolTip = nil
+        guard store.settings.displaysCodexUsage, refresh, codex.running else { return }
+        refreshAllowance()
+        allowanceTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            if self?.codex.running == true { self?.refreshAllowance() }
+        }
+    }
     @objc private func refreshAllowance() {
+        guard store.settings.displaysCodexUsage else { return }
         guard !readingAllowance else { return }
         readingAllowance = true
+        let generation = allowanceGeneration
         codex.call("account/rateLimits/read", [:]) { [weak self] result in
             guard let self = self else { return }
+            guard self.allowanceGeneration == generation, self.store.settings.displaysCodexUsage else { return }
             self.readingAllowance = false
             guard case .success(let payload) = result,
                   let snapshot = payload["rateLimits"] as? [String: Any] else {
@@ -558,8 +573,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
 
     private func openThread() {
         // Codex may write inside your projects and Notadot's own folder; nowhere else without asking.
-        var params: [String: Any] = ["cwd": FileManager.default.homeDirectoryForCurrentUser.path, "runtimeWorkspaceRoots": workspaceRoots, "developerInstructions": instructions(), "config": ["model_auto_compact_token_limit": 96_000]]
-        if !store.settings.model.isEmpty { params["model"] = store.settings.model }
+        var params: [String: Any] = ["cwd": FileManager.default.homeDirectoryForCurrentUser.path, "runtimeWorkspaceRoots": workspaceRoots, "developerInstructions": instructions(), "config": ["model_auto_compact_token_limit": store.settings.compactionLimit(for: store.settings.activeModel)]]
+        if !store.settings.activeModel.isEmpty { params["model"] = store.settings.activeModel }
         let method: String
         if let id = store.session.threadID { method = "thread/resume"; params["threadId"] = id }
         else { method = "thread/start"; params["dynamicTools"] = NativeTools.definitions }
@@ -581,7 +596,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
                 }
                 if self.store.session.threadID == nil { self.store.session.toolVersion = NativeTools.version }
                 self.explainToolUpgrade()
-                self.jobs.resumeAll(); self.flushJobNotes()
+                self.jobs.disconnected(); self.flushJobNotes()
                 self.updateControls(); self.persist(); self.scheduleRender()
             }
         }
@@ -604,13 +619,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
                 composer.string = text + composer.string; refreshImages()
             } else { drafts[key] = text + (drafts[key] ?? "") }
         }
-        if let id = selectedJobID {
-            clearDraft()
-            jobs.send(id, prompt, images: images) { [weak self] result in
-                if case .failure(let error) = result { restore(); self?.status.stringValue = error.localizedDescription }
-            }
-            return
-        }
+        guard selectedJobID == nil else { return }
         guard let thread = activeThreadID, !busy || turnID != nil else { return }
         if !notesOverlay.isHidden { toggleNotes() }
         var input: [[String: Any]] = [["type": "text", "text": "\(store.settings.title) local clock: \(ISO8601DateFormatter().string(from: Date())) · timezone \(TimeZone.current.identifier)."], ["type": "text", "text": prompt]]
@@ -646,6 +655,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         if let thread = p["threadId"] as? String, thread != activeThreadID { return }
         switch method {
         case "turn/started": busy = true; store.session.threadID = activeThreadID; persist(); turnID = (p["turn"] as? [String: Any])?["id"] as? String; status.stringValue = "Working…"; updateControls()
+        case "turn/progress":
+            if busy, selectedJobID == nil, p["turnId"] as? String == turnID { status.stringValue = p["message"] as? String ?? "Working…" }
         case "item/agentMessage/delta":
             Transcript.delta(p, turn: p["turnId"] as? String ?? turnID, messages: &store.session.messages)
             scheduleRender()
@@ -692,7 +703,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
                 }
             }
         } else if method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" {
-            let alert = NSAlert(); alert.messageText = job.map { "Job ‘\($0.title)’ requests approval" } ?? "Codex requests approval"
+            let alert = NSAlert(); alert.messageText = job.map { "Job ‘\($0.title)’ requests approval" } ?? "The assistant requests approval"
             var detail = p["reason"] as? String ?? "Review this action before allowing it."
             if let command = p["command"] as? String { detail += "\n\n" + command }
             if let cwd = p["cwd"] as? String { detail += "\n\nFolder: " + cwd }
@@ -707,7 +718,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         } else if method == "item/tool/requestUserInput" {
             var answers: [String: Any] = [:]
             for question in p["questions"] as? [[String: Any]] ?? [] {
-                let alert = NSAlert(); alert.messageText = job.map { "Job ‘\($0.title)’ needs input" } ?? question["header"] as? String ?? "Codex needs input"; alert.informativeText = question["question"] as? String ?? ""
+                let alert = NSAlert(); alert.messageText = job.map { "Job ‘\($0.title)’ needs input" } ?? question["header"] as? String ?? "The assistant needs input"; alert.informativeText = question["question"] as? String ?? ""
                 let input = field(); input.frame = NSRect(x: 0, y: 0, width: 420, height: 26)
                 if let options = question["options"] as? [[String: Any]] { alert.informativeText += "\n\n" + options.compactMap { $0["label"] as? String }.joined(separator: "\n") }
                 alert.accessoryView = input; alert.addButton(withTitle: "Send"); alert.addButton(withTitle: "Cancel")
@@ -733,12 +744,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         }
     }
     @objc private func interrupt() {
-        if let id = selectedJobID { jobs.interrupt(id); return }
+        guard selectedJobID == nil else { return }
         guard let thread = store.session.threadID, let turn = turnID else { return }
         codex.call("turn/interrupt", ["threadId": thread, "turnId": turn]) { [weak self] result in if case .failure(let error) = result { self?.showError(error) } }
     }
     @objc private func reconnect() {
-        guard !busy, !jobs.hasWorking else { showError(AppError.message("Stop active turns and jobs before reconnecting.")); return }
+        guard !busy, !jobs.hasWorking else { showError(AppError.message("Stop the active turn before reconnecting.")); return }
         if codex.running { codex.stop(); status.stringValue = "Disconnecting…"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.connect() } }
         else { connect() }
     }
@@ -751,17 +762,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         selectJob(nil)
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let current = store.directory.appendingPathComponent("session.json")
+        let current = store.directory.appendingPathComponent(Store.sessionFile(store.settings.provider))
         try? FileManager.default.copyItem(at: current, to: store.directory.appendingPathComponent("session-\(stamp).json"))
         store.session = Session(); persist(); activeThreadID = nil; turnID = nil; toolItems = [:]; render()
         if ready { ready = false; openThread() } else { connect() }
     }
     @objc private func settings() {
+        guard !busy, !jobs.hasWorking else { showError(AppError.message("Stop the active turn before changing Settings.")); return }
         settingsWindow = SettingsWindow(store: store, models: { [weak self] done in self?.listModels(done) })
         settingsWindow?.saved = { [weak self] codexChanged in
             guard let self = self else { return }
             self.applyConfiguredName()
-            if codexChanged { self.reconnect() }
+            if codexChanged {
+                self.codex.stop(); self.jobs.disconnected(); self.selectJob(nil)
+                self.activeThreadID = nil; self.turnID = nil; self.toolItems = [:]
+                self.ready = false; self.busy = false; self.render(); self.refreshJobs(); self.connect()
+            } else { self.configureAllowance(refresh: true) }
         }
         settingsWindow?.newSession = { [weak self] in self?.newSession() }
         settingsWindow?.show()
@@ -817,6 +833,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
     private func attachImage(_ data: Data, to key: String? = nil) {
+        guard selectedJobID == nil else { return }
         do {
             let target = key ?? draftKey
             imageDrafts[target, default: []].append(try ChatImage(data: data))
@@ -1017,10 +1034,11 @@ extension Int {
 
 extension App {
     private func explainToolUpgrade() {
+        guard store.settings.provider == .codex else { return }
         guard store.session.threadID != nil, store.session.toolVersion != NativeTools.version else { return }
         let marker = "native-tools-\(NativeTools.version)"
         guard !store.session.messages.contains(where: { $0.itemID == marker }) else { return }
-        append("system", "New native tools are available. This Codex version keeps the tools a thread was created with and cannot replace them on resume. Choose Settings → New Session to enable the new actions. Your conversation is archived and notes carry over.", id: marker)
+        append("system", "Native tool definitions have changed. This Codex version keeps the tools a thread was created with and cannot replace them on resume. Choose Settings → New Session to refresh the tool list. Work is now executed directly; job delegation has been removed. Your conversation is archived and notes carry over.", id: marker)
     }
     private func reportJob(_ job: Job, _ state: String) {
         let note = "Job ‘\(String(job.title.prefix(120)))’ \(state). ID: \(job.id)."

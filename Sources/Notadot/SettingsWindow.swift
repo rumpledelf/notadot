@@ -20,122 +20,165 @@ func pin(_ view: NSView, in parent: NSView, inset: CGFloat = 16) {
     NSLayoutConstraint.activate([view.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: inset), view.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -inset), view.topAnchor.constraint(equalTo: parent.topAnchor, constant: inset), view.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -inset)])
 }
 
-final class SettingsWindow: NSObject, NSWindowDelegate {
+final class SettingsWindow: NSObject, NSWindowDelegate, NSComboBoxDelegate {
     let store: Store
     let window: NSWindow
-    var saved: ((_ codexChanged: Bool) -> Void)?
+    var saved: ((_ backendChanged: Bool) -> Void)?
     var newSession: (() -> Void)?
-    private let name: NSTextField
-    private let editor = NSPopUpButton(), model = NSPopUpButton(), jobsModel = NSPopUpButton(), codex = NSPopUpButton()
-    private let codexNote = label(""), error = label("")
-    private var codexChoice: String
-    static let editors: [(name: String, bundle: String)] = [("BBEdit", "com.barebones.bbedit"), ("Visual Studio Code", "com.microsoft.VSCode"), ("Sublime Text", "com.sublimetext.4"), ("Zed", "dev.zed.Zed"), ("Nova", "com.panic.Nova"), ("CotEditor", "com.coteditor.CotEditor"), ("Typora", "abnerworks.Typora"), ("Obsidian", "md.obsidian"), ("MacDown", "com.uranusjr.macdown")]
+    private let name: NSTextField, editor: NSTextField, executable: NSTextField
+    private let provider = NSPopUpButton(), model = NSComboBox()
+    private let compactAt = field("96000")
+    private var shownModel = ""
+    private let showUsage = NSButton(checkboxWithTitle: "Show 5-hour and weekly limits", target: nil, action: nil)
+    private let key = NSSecureTextField(), error = label("")
+    private let keyNote = label("Leave blank to keep the saved key. Keys are stored in macOS Keychain.")
+    private let refresh: NSButton
+    private var draft: Settings
+    private var selected: Provider
+    private var keys: [Provider: String] = [:]
+    private var fetching = false
+    private var requestGeneration = 0
+    private let codexModels: (@escaping ([(id: String, name: String)]) -> Void) -> Void
 
-    init(store: Store, models: (@escaping ([(id: String, name: String)]) -> Void) -> Void) {
-        self.store = store; let s = store.settings; codexChoice = s.codex
-        name = field(s.title)
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 375), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    init(store: Store, models: @escaping (@escaping ([(id: String, name: String)]) -> Void) -> Void) {
+        self.store = store; draft = store.settings; selected = store.settings.provider; codexModels = models
+        name = field(store.settings.title); editor = field(store.settings.editor, placeholder: "Default Markdown app")
+        executable = field(store.settings.codex, placeholder: "Automatic")
+        refresh = NSButton(title: "Load models", target: nil, action: nil)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 600), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
-        window.title = "\(s.title) Settings"; window.isReleasedWhenClosed = false; window.delegate = self
-
-        // Notes editor: installed editors by name, plus whatever was chosen before.
-        editor.addItem(withTitle: "Default app for Markdown"); editor.lastItem?.representedObject = ""
-        var editorNames = ["TextEdit"] + Self.editors.filter { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.bundle) != nil }.map(\.name)
-        if !s.editor.isEmpty && !editorNames.contains(s.editor) { editorNames.append(s.editor) }
-        for n in editorNames { editor.addItem(withTitle: n); editor.lastItem?.representedObject = n }
-        editor.menu?.addItem(.separator()); editor.addItem(withTitle: "Choose App…"); editor.lastItem?.representedObject = "choose"
-        editor.selectItem(at: max(0, editor.indexOfItem(withRepresentedObject: s.editor)))
-        editor.target = self; editor.action = #selector(editorPicked)
-
-        // Model: the connected Codex lists what's available; until then just the current choice.
-        model.addItem(withTitle: "Codex default"); model.lastItem?.representedObject = ""
-        if !s.model.isEmpty { model.addItem(withTitle: s.model); model.lastItem?.representedObject = s.model; model.selectItem(at: 1) }
-        jobsModel.addItem(withTitle: "Choose a model for jobs…"); jobsModel.lastItem?.representedObject = ""
-        if !s.jobsModel.isEmpty { jobsModel.addItem(withTitle: s.jobsModel); jobsModel.lastItem?.representedObject = s.jobsModel; jobsModel.selectItem(at: 1) }
-        models { [weak self] list in DispatchQueue.main.async { self?.fillModels(list) } }
-
-        codex.target = self; codex.action = #selector(codexPicked); fillCodex()
-        codexNote.font = .systemFont(ofSize: 11); codexNote.textColor = .secondaryLabelColor
-        error.textColor = .systemRed; error.isHidden = true
-        for p in [editor, model, jobsModel, codex] { p.widthAnchor.constraint(equalToConstant: 280).isActive = true }
-        name.widthAnchor.constraint(equalToConstant: 240).isActive = true
-
-        let newSessionButton = button("New Session…", self, #selector(startNewSession))
-        let sessionNote = label("Archives this conversation and starts a fresh one. Notes carry over."); sessionNote.font = .systemFont(ofSize: 11); sessionNote.textColor = .secondaryLabelColor
+        window.title = "Settings"; window.isReleasedWhenClosed = false; window.delegate = self
+        for value in Provider.allCases { provider.addItem(withTitle: value.title); provider.lastItem?.representedObject = value.rawValue }
+        provider.selectItem(at: provider.indexOfItem(withRepresentedObject: selected.rawValue))
+        provider.target = self; provider.action = #selector(providerPicked)
+        key.placeholderString = "Paste API key"; key.widthAnchor.constraint(equalToConstant: 350).isActive = true
+        for combo in [model] { combo.isEditable = true; combo.completes = true; combo.widthAnchor.constraint(equalToConstant: 350).isActive = true }
+        model.delegate = self
+        compactAt.widthAnchor.constraint(equalToConstant: 130).isActive = true
+        compactAt.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        refresh.target = self; refresh.action = #selector(loadModels)
+        keyNote.font = .systemFont(ofSize: 11); keyNote.textColor = .secondaryLabelColor
+        let modelNote = label("Load available models, or enter an exact model ID.")
+        modelNote.textColor = .secondaryLabelColor
+        let sessionNote = label("Each provider keeps its own chat. Notes and projects are shared.")
+        sessionNote.textColor = .secondaryLabelColor
+        showUsage.state = draft.showCodexUsage ? .on : .off
+        showUsage.toolTip = "Available with Codex app-server. API providers do not use these plan limits."
         let grid = NSGridView(views: [
-            [right("Name"), name],
-            [right("Notes editor"), editor],
-            [right("Model"), model],
-            [right("Jobs model"), jobsModel],
-            [right("Codex"), column([codex, codexNote])],
-            [right("Session"), column([newSessionButton, sessionNote])],
+            [label("Name"), name], [label("Notes editor"), row(editor, button("Choose…", self, #selector(chooseEditor)))],
+            [label("Provider"), provider], [label("API key"), column([key, keyNote])],
+            [label("Model"), column([model, row(refresh), modelNote])], [label("Compact at"), column([row(compactAt, label("input tokens")), label("Saved per provider and model. Leave room below its context limit.")])],
+            [label("Usage display"), column([showUsage, label("Codex app-server only; hidden for API providers.")])],
+            [label("Codex executable"), executable],
+            [label("Session"), column([button("New Session…", self, #selector(startNewSession)), sessionNote])]
         ])
-        grid.rowSpacing = 14; grid.columnSpacing = 12; grid.column(at: 0).xPlacement = .trailing; grid.rowAlignment = .firstBaseline
+        grid.rowSpacing = 12; grid.columnSpacing = 12; grid.column(at: 0).xPlacement = .trailing
+        error.textColor = .systemRed; error.isHidden = true
         let cancel = button("Cancel", self, #selector(cancel)); cancel.keyEquivalent = "\u{1b}"
         let save = button("Save", self, #selector(save)); save.keyEquivalent = "\r"
-        let gap = NSView(); gap.setContentHuggingPriority(.init(1), for: .horizontal)
-        let buttons = row(gap, cancel, save)
+        let spacer = NSView(); spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        let buttons = row(spacer, cancel, save)
         let filler = NSView(); filler.setContentHuggingPriority(.init(1), for: .vertical)
-        let stack = column([grid, error, filler, buttons])
-        pin(stack, in: window.contentView!, inset: 24)
+        grid.setContentHuggingPriority(.required, for: .vertical)
+        let stack = column([grid, error, filler, buttons]); pin(stack, in: window.contentView!, inset: 24)
         buttons.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        window.center()
+        displayProvider(); window.center()
     }
-    private func right(_ text: String) -> NSTextField { let l = label(text); l.alignment = .right; return l }
     func show() { window.makeKeyAndOrderFront(nil) }
-    private func fillModels(_ list: [(id: String, name: String)]) {
-        let selectedJob = jobsModel.selectedItem?.representedObject as? String ?? ""
-        jobsModel.removeAllItems(); jobsModel.addItem(withTitle: "Choose a model for jobs…"); jobsModel.lastItem?.representedObject = ""
-        for m in list { jobsModel.addItem(withTitle: m.name); jobsModel.lastItem?.representedObject = m.id }
-        if !selectedJob.isEmpty && !list.contains(where: { $0.id == selectedJob }) { jobsModel.addItem(withTitle: selectedJob); jobsModel.lastItem?.representedObject = selectedJob }
-        jobsModel.selectItem(at: max(0, jobsModel.indexOfItem(withRepresentedObject: selectedJob)))
-        let current = model.selectedItem?.representedObject as? String ?? ""
-        model.removeAllItems(); model.addItem(withTitle: "Codex default"); model.lastItem?.representedObject = ""
-        var ids = list.map(\.id)
-        for m in list { model.addItem(withTitle: m.name); model.lastItem?.representedObject = m.id }
-        if !current.isEmpty && !ids.contains(current) { model.addItem(withTitle: current); model.lastItem?.representedObject = current; ids.append(current) }
-        model.selectItem(at: max(0, model.indexOfItem(withRepresentedObject: current)))
+    private func capture() {
+        rememberCompaction()
+        if selected == .codex { draft.model = model.stringValue }
+        else { draft.providerModels[selected.rawValue] = model.stringValue }
+        keys[selected] = key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    private func fillCodex() {
-        codex.removeAllItems()
-        let found = Store.codexPath("")
-        codex.addItem(withTitle: "Automatic"); codex.lastItem?.representedObject = ""
-        if !codexChoice.isEmpty { codex.addItem(withTitle: codexChoice); codex.lastItem?.representedObject = codexChoice }
-        codex.menu?.addItem(.separator()); codex.addItem(withTitle: "Choose Executable…"); codex.lastItem?.representedObject = "choose"
-        codex.selectItem(at: codexChoice.isEmpty ? 0 : 1)
-        let path = Store.codexPath(codexChoice)
-        codexNote.stringValue = path.map { "Using \($0)" } ?? (codexChoice.isEmpty ? (found == nil ? "Not found. Install Codex, or choose it." : "") : "Not found at that path.")
+    private func displayProvider() {
+        draft.provider = selected
+        model.removeAllItems()
+        model.stringValue = draft.activeModel
+        shownModel = model.stringValue; compactAt.stringValue = String(draft.compactionLimit(for: shownModel))
+        key.stringValue = keys[selected] ?? ""; key.isEnabled = selected != .codex
+        keyNote.stringValue = selected == .codex ? "Uses the installed CLI's sign-in." : "Leave blank to keep the saved key. Stored in macOS Keychain."
+        executable.isEnabled = selected == .codex
+        showUsage.isEnabled = selected == .codex
+        refresh.isEnabled = true; refresh.title = "Load models"; fetching = false; error.isHidden = true
     }
-    @objc private func editorPicked() {
-        guard editor.selectedItem?.representedObject as? String == "choose" else { return }
+    private func rememberCompaction() {
+        if let value = Int(compactAt.stringValue.replacingOccurrences(of: ",", with: "")), value > 0 {
+            draft.compactionLimits[draft.compactionKey(for: shownModel)] = value
+        }
+    }
+    private func modelChanged() {
+        guard shownModel != model.stringValue else { return }
+        rememberCompaction(); shownModel = model.stringValue
+        compactAt.stringValue = String(draft.compactionLimit(for: shownModel))
+    }
+    func comboBoxSelectionDidChange(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.modelChanged() }
+    }
+    func controlTextDidEndEditing(_ notification: Notification) { modelChanged() }
+    @objc private func providerPicked() {
+        capture(); requestGeneration += 1
+        selected = Provider(rawValue: provider.selectedItem?.representedObject as? String ?? "") ?? .gemini
+        displayProvider()
+    }
+    @objc private func loadModels() {
+        guard !fetching else { return }
+        capture(); fetching = true; refresh.isEnabled = false; refresh.title = "Loading…"
+        let generation = requestGeneration
+        let done: (Result<[(id: String, name: String)], Error>) -> Void = { [weak self] result in
+            guard let self = self, self.requestGeneration == generation else { return }
+            self.fetching = false; self.refresh.isEnabled = true; self.refresh.title = "Load models"
+            do {
+                let list = try result.get()
+                guard !list.isEmpty else { throw AppError.message("No models found. Enter a model ID, or check your key and connection.") }
+                let current = self.model.stringValue
+                for combo in [self.model] { combo.removeAllItems(); combo.addItems(withObjectValues: list.map(\.id)) }
+                self.model.stringValue = current; self.error.isHidden = true
+            } catch { self.showError(error) }
+        }
+        if selected == .codex { codexModels { done(.success($0)) }; return }
+        do {
+            let value = keys[selected] ?? ""
+            let apiKey = try value.isEmpty ? ProviderKeys.read(selected) : value
+            guard !apiKey.isEmpty else { throw AppError.message("Paste your API key to load models.") }
+            APITransport(provider: selected, key: apiKey).models(completion: done)
+        } catch { done(.failure(error)) }
+    }
+    private func showError(_ value: Error) { error.stringValue = value.localizedDescription; error.isHidden = false }
+    @objc private func chooseEditor() {
         let panel = NSOpenPanel(); panel.allowedFileTypes = ["app"]; panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        if panel.runModal() == .OK, let url = panel.url {
-            let appName = url.deletingPathExtension().lastPathComponent
-            if editor.indexOfItem(withRepresentedObject: appName) < 0 { editor.insertItem(withTitle: appName, at: editor.numberOfItems - 2); editor.item(at: editor.numberOfItems - 3)?.representedObject = appName }
-            editor.selectItem(at: editor.indexOfItem(withRepresentedObject: appName))
-        } else { editor.selectItem(at: max(0, editor.indexOfItem(withRepresentedObject: store.settings.editor))) }
-    }
-    @objc private func codexPicked() {
-        guard codex.selectedItem?.representedObject as? String == "choose" else { codexChoice = codex.selectedItem?.representedObject as? String ?? ""; fillCodex(); return }
-        let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.treatsFilePackagesAsDirectories = true
-        if panel.runModal() == .OK, let url = panel.url { codexChoice = url.path }
-        fillCodex()
+        if panel.runModal() == .OK, let url = panel.url { editor.stringValue = url.deletingPathExtension().lastPathComponent }
     }
     @objc private func startNewSession() { window.close(); newSession?() }
     @objc private func cancel() { window.close() }
     @objc private func save() {
-        var s = store.settings
-        s.title = name.stringValue.trimmingCharacters(in: .whitespaces)
-        s.editor = editor.selectedItem?.representedObject as? String ?? ""
-        s.model = model.selectedItem?.representedObject as? String ?? ""
-        s.jobsModel = jobsModel.selectedItem?.representedObject as? String ?? ""
-        s.codex = codexChoice
+        modelChanged()
+        guard let limit = Int(compactAt.stringValue.replacingOccurrences(of: ",", with: "")), limit > 0 else { showError(AppError.message("Enter a positive token count for compaction.")); return }
+        draft.showCodexUsage = showUsage.state == .on
+        capture(); draft.title = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft.editor = editor.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft.codex = executable.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            try store.validate(s)
-            let codexChanged = s.codex != store.settings.codex || s.model != store.settings.model
-            let old = store.settings; store.settings = s
-            do { try store.saveSettings() } catch { store.settings = old; throw error }
-            window.close(); saved?(codexChanged)
-        } catch { self.error.stringValue = error.localizedDescription; self.error.isHidden = false }
+            try store.validate(draft)
+            if selected != .codex {
+                guard !draft.activeModel.isEmpty else { throw AppError.message("Choose or enter a model ID.") }
+                let valid = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._:")
+                for value in [draft.activeModel] where !value.isEmpty {
+                    guard value.unicodeScalars.allSatisfy({ valid.contains($0) }) else { throw AppError.message("Use an exact model ID without spaces or slashes.") }
+                }
+                let value = keys[selected] ?? ""
+                let apiKey = try value.isEmpty ? ProviderKeys.read(selected) : value
+                guard !apiKey.isEmpty else { throw AppError.message("Enter your API key.") }
+            }
+            let old = store.settings
+            let changed = old.provider != selected || old.activeModel != draft.activeModel || old.codex != draft.codex || old.compactionLimits != draft.compactionLimits || !(keys[selected] ?? "").isEmpty
+            for (provider, value) in keys where provider != .codex && !value.isEmpty { try ProviderKeys.save(value, provider: provider) }
+            if old.provider != selected { try store.switchProvider(to: draft) }
+            else {
+                store.settings = draft
+                do { try store.saveSettings() } catch { store.settings = old; throw error }
+            }
+            window.close(); saved?(changed)
+        } catch { showError(error) }
     }
 }
