@@ -3,10 +3,17 @@ import Foundation
 private final class APIFixtureProtocol: URLProtocol {
     static var responses: [(Int, [String: Any])] = []
     static var requests: [URLRequest] = []
+    static var bodies: [Data] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.requests.append(request)
+        if let stream = request.httpBodyStream {
+            var body = Data(), buffer = [UInt8](repeating: 0, count: 65_536)
+            stream.open(); defer { stream.close() }
+            while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { body.append(contentsOf: buffer[..<count]) }
+            Self.bodies.append(body)
+        } else { Self.bodies.append(request.httpBody ?? Data()) }
         guard !Self.responses.isEmpty else { client?.urlProtocol(self, didFailWithError: AppError.message("Unexpected fixture request")); return }
         let (status, object) = Self.responses.removeFirst()
         let streaming = request.url?.path.hasSuffix(":streamGenerateContent") == true && status == 200
@@ -33,20 +40,20 @@ func apiSelfTest(directory: URL) throws {
         switch provider {
         case .gemini:
             let part: [String: Any] = tool.map { ["functionCall": ["id": "call-1", "name": $0, "args": $0 == "shell" ? ["command": "echo must-not-run"] : ["action": "notes_read"]], "thoughtSignature": "opaque-signature"] } ?? ["text": text]
-            return ["candidates": [["content": ["role": "model", "parts": [part]], "finishReason": "STOP"]], "usageMetadata": ["promptTokenCount": 123]]
+            return ["candidates": [["content": ["role": "model", "parts": [part]], "finishReason": "STOP"]], "usageMetadata": ["promptTokenCount": 123, "cachedContentTokenCount": 100]]
         case .anthropic:
             let part: [String: Any] = tool.map { ["type": "tool_use", "id": "call-1", "name": $0, "input": $0 == "shell" ? ["command": "echo must-not-run"] : ["action": "notes_read"]] } ?? ["type": "text", "text": text]
-            return ["content": [part], "stop_reason": tool == nil ? "end_turn" : "tool_use", "usage": ["input_tokens": 123]]
+            return ["content": [part], "stop_reason": tool == nil ? "end_turn" : "tool_use", "usage": ["input_tokens": 20, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 3]]
         default:
             let message: [String: Any] = tool.map { ["role": "assistant", "tool_calls": [["id": "call-1", "type": "function", "function": ["name": $0, "arguments": $0 == "shell" ? "{\"command\":\"echo must-not-run\"}" : "{\"action\":\"notes_read\"}"]]]] } ?? ["role": "assistant", "content": text]
-            return ["choices": [["message": message, "finish_reason": tool == nil ? "stop" : "tool_calls"]], "usage": ["prompt_tokens": 123]]
+            return ["choices": [["message": message, "finish_reason": tool == nil ? "stop" : "tool_calls"]], "usage": ["prompt_tokens": 123, "prompt_tokens_details": ["cached_tokens": 100]]]
         }
     }
     let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [APIFixtureProtocol.self]
     let session = URLSession(configuration: config)
     defer { session.invalidateAndCancel() }
     for provider in [Provider.gemini, .openai, .anthropic] {
-        APIFixtureProtocol.responses = []; APIFixtureProtocol.requests = []
+        APIFixtureProtocol.responses = []; APIFixtureProtocol.requests = []; APIFixtureProtocol.bodies = []
         let agent = try APIAgent(provider: provider, key: "fixture-key", directory: directory, session: session)
         var thread = "", finished = false, failure: Error?, calls = 0, turn = "", final = ""
         agent.event = { method, params in
@@ -70,6 +77,18 @@ func apiSelfTest(directory: URL) throws {
         agent.call("turn/start", ["threadId": thread, "input": [["text": "Read notes"]]]) { if case .failure(let error) = $0 { failure = error } }
         try wait { finished || failure != nil }; if let failure = failure { throw failure }
         try check(calls == 1 && final == "Finished" && APIFixtureProtocol.requests.count == 2, "\(provider.title): native tool loop completes")
+        let bodies = try APIFixtureProtocol.bodies.map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] ?? [:] }
+        let historyKey = provider == .gemini ? "contents" : "messages"
+        let first = bodies[0][historyKey] as? [[String: Any]] ?? [], second = bodies[1][historyKey] as? [[String: Any]] ?? []
+        func fixed(_ body: [String: Any]) -> NSDictionary { body.filter { $0.key != historyKey } as NSDictionary }
+        try check(!first.isEmpty && second.count > first.count && Array(second.prefix(first.count)) as NSArray == first as NSArray && fixed(bodies[0]) == fixed(bodies[1]), "\(provider.title): follow-up requests only append to the prompt")
+        try check(try zip(bodies, APIFixtureProtocol.bodies).allSatisfy { try APIWire.encode($0) == $1 }, "\(provider.title): request bytes are reproducible")
+        if provider == .anthropic {
+            let system = bodies[0]["system"] as? [[String: Any]] ?? []
+            try check(system.last?["cache_control"] != nil && bodies[0]["cache_control"] != nil, "Anthropic: tools, system and history request caching")
+        }
+        let usageLog = try String(contentsOf: directory.appendingPathComponent("api-usage.log"))
+        try check(usageLog.contains("\(provider.rawValue) fixture-model reply input=123 cached=100"), "\(provider.title): cached tokens are logged")
         let file = directory.appendingPathComponent("api-threads/\(provider.rawValue)/\(thread).json")
         let saved = try String(contentsOf: file)
         try check(saved.contains("Fixture notes") && !saved.contains("fixture-key"), "\(provider.title): tool result persists without credentials")
@@ -111,6 +130,18 @@ func apiSelfTest(directory: URL) throws {
         resumed.call("turn/start", ["threadId": thread, "input": [["text": "Continue after threshold"]]]) { if case .failure(let error) = $0 { failure = error } }
         try wait { finished || failure != nil }; if let failure = failure { throw failure }
         try check(APIFixtureProtocol.requests.count == before + 2 && (try String(contentsOf: file)).contains("Automatic summary"), "\(provider.title): configured per-model threshold triggers automatic compaction")
+        var stopMessage = ""; finished = false
+        resumed.event = { method, params in
+            guard method == "turn/completed" else { return }
+            stopMessage = ((params["turn"] as? [String: Any])?["error"] as? [String: Any])?["message"] as? String ?? ""; finished = true
+        }
+        resumed.request = { id, _, _ in resumed.reply(id, ["success": true, "contentItems": [["type": "inputText", "text": "Again"]]]) }
+        resumed.call("thread/resume", ["threadId": thread, "model": "fixture-model"]) { if case .failure(let error) = $0 { failure = error } }
+        let beforeLoop = APIFixtureProtocol.requests.count
+        APIFixtureProtocol.responses = Array(repeating: (200, response(provider, tool: "shell")), count: APIAgent.maxRequests + 1)
+        resumed.call("turn/start", ["threadId": thread, "input": [["text": "Loop"]]]) { if case .failure(let error) = $0 { failure = error } }
+        try wait { finished || failure != nil }; if let failure = failure { throw failure }
+        try check(APIFixtureProtocol.requests.count == beforeLoop + APIAgent.maxRequests && stopMessage.contains("Stopped after"), "\(provider.title): a runaway tool loop stops at the request limit")
         resumed.stop()
     }
     var commandDone = false, commandOutput = "", commandStatus: Int32 = -1
@@ -139,12 +170,14 @@ func apiSelfTest(directory: URL) throws {
     try store.saveSettings()
     let limits = try Store(directory: store.directory).settings
     try check(limits.compactionLimit(for: "model-a") == 32_000 && limits.compactionLimit(for: "model-b") == 200_000, "Compaction thresholds persist separately for each provider/model")
+    try check(limits.compactionLimit(for: "new-model") == 40_000, "New API models compact at 40,000 tokens")
     let native = NativeTools(store: store, runtimes: RuntimeManager(directory: store.directory))
     var rejectedJob = false
     native.performAsync(["action": "job_start", "task": "Do not start this"]) { if case .failure = $0 { rejectedJob = true } }
     try check(rejectedJob, "Legacy job tool calls are rejected after delegation is removed")
     let old = try JSONDecoder().decode(Settings.self, from: Data("{}".utf8))
     try check(old.provider == .codex, "Existing settings retain the Codex backend")
+    try check(old.compactionLimit(for: "any") == 96_000, "Codex keeps its 96,000 compaction default")
     var result: Result<[String: Any], Error>?
     APIFixtureProtocol.responses = [(401, ["error": ["message": "Invalid fixture-key"]])]
     let transport = APITransport(provider: .openai, key: "fixture-key", session: session)

@@ -27,7 +27,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSComboBoxDelegate {
     var newSession: (() -> Void)?
     private let name: NSTextField, editor: NSTextField, executable: NSTextField
     private let provider = NSPopUpButton(), model = NSComboBox()
-    private let compactAt = field("96000")
+    private let compactAt = field("40000")
     private var shownModel = ""
     private let showUsage = NSButton(checkboxWithTitle: "Show 5-hour and weekly limits", target: nil, action: nil)
     private let key = NSSecureTextField(), error = label("")

@@ -15,7 +15,7 @@ final class APITransport {
         case .anthropic: request.setValue(key, forHTTPHeaderField: "x-api-key"); request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         default: request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         }
-        if let body = body { request.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        if let body = body { request.httpBody = try APIWire.encode(body) }
         return request
     }
     @discardableResult func generate(model: String, body: [String: Any], delta: @escaping (String) -> Void, completion: @escaping (Result<[String: Any], Error>) -> Void) -> URLSessionDataTask? {

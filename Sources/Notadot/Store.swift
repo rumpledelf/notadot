@@ -46,7 +46,9 @@ struct Settings: Codable {
     var clipboardEnabled = false
     var projects: [Project] = []
     func compactionKey(for model: String) -> String { provider.rawValue + ":" + model }
-    func compactionLimit(for model: String) -> Int { max(1, compactionLimits[compactionKey(for: model)] ?? 96_000) }
+    /// API backends bill the whole context on every request, so they compact sooner than Codex.
+    static let apiCompactionLimit = 40_000, codexCompactionLimit = 96_000
+    func compactionLimit(for model: String) -> Int { max(1, compactionLimits[compactionKey(for: model)] ?? (provider == .codex ? Self.codexCompactionLimit : Self.apiCompactionLimit)) }
     var displaysCodexUsage: Bool { provider == .codex && showCodexUsage }
     var activeModel: String { provider == .codex ? model : providerModels[provider.rawValue] ?? "" }
     var activeJobsModel: String { provider == .codex ? jobsModel : providerJobsModels[provider.rawValue] ?? "" }
