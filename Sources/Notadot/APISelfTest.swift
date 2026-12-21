@@ -43,11 +43,21 @@ func apiSelfTest(directory: URL) throws {
             return ["candidates": [["content": ["role": "model", "parts": [part]], "finishReason": "STOP"]], "usageMetadata": ["promptTokenCount": 123, "cachedContentTokenCount": 100]]
         case .anthropic:
             let part: [String: Any] = tool.map { ["type": "tool_use", "id": "call-1", "name": $0, "input": $0 == "shell" ? ["command": "echo must-not-run"] : ["action": "notes_read"]] } ?? ["type": "text", "text": text]
-            return ["content": [part], "stop_reason": tool == nil ? "end_turn" : "tool_use", "usage": ["input_tokens": 20, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 3]]
+            return ["content": [["type": "thinking", "thinking": "", "signature": "bound-thinking"], part], "stop_reason": tool == nil ? "end_turn" : "tool_use", "usage": ["input_tokens": 20, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 3]]
         default:
             let message: [String: Any] = tool.map { ["role": "assistant", "tool_calls": [["id": "call-1", "type": "function", "function": ["name": $0, "arguments": $0 == "shell" ? "{\"command\":\"echo must-not-run\"}" : "{\"action\":\"notes_read\"}"]]]] } ?? ["role": "assistant", "content": text]
             return ["choices": [["message": message, "finish_reason": tool == nil ? "stop" : "tool_calls"]], "usage": ["prompt_tokens": 123, "prompt_tokens_details": ["cached_tokens": 100]]]
         }
+    }
+    try check(APIUsage(input: 200, cached: 150, output: 5).summary(requests: 2) == "Latest turn · 2 requests\nInput 200 · 75% cached\nOutput 5", "Turn usage summary shows requests, cached share and output")
+    let clipped = APIWire.clipped("START" + String(repeating: "x", count: 50_000) + "END")
+    try check(clipped.count < 16_200 && clipped.hasPrefix("START") && clipped.hasSuffix("END") && APIWire.clipped("short") == "short", "Long command output keeps its start and end")
+    for provider in [Provider.gemini, .openai, .anthropic] {
+        let image = ["url": "data:image/png;base64,QUJD"]
+        let history = try (1...3).flatMap { [try APIWire.user([["text": "Turn \($0)"], image], provider: provider), ["role": provider == .gemini ? "model" : "assistant", "content": "ok"]] }
+        let encoded = try APIWire.withoutOldImages(history, provider: provider).map { String(decoding: try APIWire.encode($0), as: UTF8.self) }
+        let kept = encoded.filter { $0.contains("QUJD") }.count
+        try check(encoded.count == 6 && kept == (provider == .anthropic ? 3 : 2) && encoded[0].contains("Turn 1"), "\(provider.title): only older images are dropped, and never on Anthropic")
     }
     let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [APIFixtureProtocol.self]
     let session = URLSession(configuration: config)
@@ -118,6 +128,10 @@ func apiSelfTest(directory: URL) throws {
         resumed.call("thread/compact/start", ["threadId": thread]) { if case .failure(let error) = $0 { failure = error } }
         try wait { finished || failure != nil }; if let failure = failure { throw failure }
         try check((try String(contentsOf: file)).contains("Previous conversation summary"), "\(provider.title): compaction persists a summary")
+        if provider == .anthropic {
+            let sent = APIFixtureProtocol.bodies.map { String(decoding: $0, as: UTF8.self) }
+            try check(sent[1].contains("bound-thinking") && !sent.last!.contains("bound-thinking") && !(try String(contentsOf: file)).contains("bound-thinking"), "Anthropic: thinking is returned intact in a turn and left out by compaction")
+        }
         // A configured threshold, rather than the old global 96k value, triggers automatic compaction.
         resumed.call("thread/resume", ["threadId": thread, "model": "fixture-model", "config": ["model_auto_compact_token_limit": 100]]) { if case .failure(let error) = $0 { failure = error } }
         finished = false
@@ -134,6 +148,12 @@ func apiSelfTest(directory: URL) throws {
         resumed.event = { method, params in
             guard method == "turn/completed" else { return }
             stopMessage = ((params["turn"] as? [String: Any])?["error"] as? [String: Any])?["message"] as? String ?? ""; finished = true
+        }
+        if provider == .anthropic {
+            resumed.call("thread/resume", ["threadId": thread, "model": "fixture-model"]) { if case .failure(let error) = $0 { failure = error } }
+            let same = try String(contentsOf: file).contains("bound-thinking")
+            resumed.call("thread/resume", ["threadId": thread, "model": "fixture-model", "developerInstructions": "Changed"]) { if case .failure(let error) = $0 { failure = error } }
+            try check(same && !(try String(contentsOf: file)).contains("bound-thinking"), "Anthropic: resuming keeps thinking unless the instructions or tools changed")
         }
         resumed.request = { id, _, _ in resumed.reply(id, ["success": true, "contentItems": [["type": "inputText", "text": "Again"]]]) }
         resumed.call("thread/resume", ["threadId": thread, "model": "fixture-model"]) { if case .failure(let error) = $0 { failure = error } }

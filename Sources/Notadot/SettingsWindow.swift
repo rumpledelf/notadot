@@ -68,7 +68,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSComboBoxDelegate {
             [label("Name"), name], [label("Notes editor"), row(editor, button("Choose…", self, #selector(chooseEditor)))],
             [label("Provider"), provider], [label("API key"), column([key, keyNote])],
             [label("Model"), column([model, row(refresh), modelNote])], [label("Compact at"), column([row(compactAt, label("input tokens")), label("Saved per provider and model. Leave room below its context limit.")])],
-            [label("Usage display"), column([showUsage, label("Codex app-server only; hidden for API providers.")])],
+            [label("Usage display"), column([showUsage, label("Codex only. API providers show token use instead.")])],
             [label("Codex executable"), executable],
             [label("Session"), column([button("New Session…", self, #selector(startNewSession)), sessionNote])]
         ])

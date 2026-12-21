@@ -16,6 +16,13 @@ struct APIReply {
 /// Input includes cached and cacheWrite tokens, whichever way the provider reports them.
 struct APIUsage {
     var input = 0, cached = 0, cacheWrite = 0, output = 0
+    static func + (a: APIUsage, b: APIUsage) -> APIUsage {
+        APIUsage(input: a.input + b.input, cached: a.cached + b.cached, cacheWrite: a.cacheWrite + b.cacheWrite, output: a.output + b.output)
+    }
+    func summary(requests: Int) -> String {
+        let percent = input > 0 ? cached * 100 / input : 0
+        return "Latest turn · \(requests) request\(requests == 1 ? "" : "s")\nInput \(input.formattedCompat) · \(percent)% cached\nOutput \(output.formattedCompat)"
+    }
 }
 
 /// Provider-specific encoding stays here; histories retain original signatures and tool IDs.
@@ -43,6 +50,42 @@ enum APIWire {
         }
         guard !parts.isEmpty else { throw AppError.message("The message is empty.") }
         return ["role": "user", provider == .gemini ? "parts" : "content": parts]
+    }
+    /// Newer Claude models reject thinking blocks once anything before them has changed, but accept leaving them all out.
+    static func withoutThinking(_ history: [[String: Any]], provider: Provider) -> [[String: Any]] {
+        guard provider == .anthropic else { return history }
+        return history.map { message in
+            guard message["role"] as? String == "assistant", let content = message["content"] as? [[String: Any]] else { return message }
+            var message = message
+            message["content"] = content.filter { !["thinking", "redacted_thinking"].contains($0["type"] as? String ?? "") }
+            return message
+        }
+    }
+    /// Replaces images older than the last two exchanges. Anthropic keeps its images until compaction,
+    /// because editing earlier messages invalidates the thinking after them.
+    static func withoutOldImages(_ history: [[String: Any]], provider: Provider) -> [[String: Any]] {
+        guard provider != .anthropic else { return history }
+        let key = provider == .gemini ? "parts" : "content"
+        let turns = history.indices.filter { index in
+            guard history[index]["role"] as? String == "user", let parts = history[index][key] as? [[String: Any]] else { return false }
+            return parts.contains { $0["text"] != nil } && !parts.contains { $0["functionResponse"] != nil }
+        }
+        guard turns.count > 2 else { return history }
+        let recent = turns[turns.count - 2], note = "[Older image removed to save tokens. Ask for it again if it is needed.]"
+        return history.enumerated().map { index, message in
+            guard index < recent, message["role"] as? String == "user", let parts = message[key] as? [[String: Any]] else { return message }
+            var message = message
+            message[key] = parts.map { part -> [String: Any] in
+                guard part["inlineData"] != nil || part["type"] as? String == "image_url" else { return part }
+                return provider == .gemini ? ["text": note] : ["type": "text", "text": note]
+            }
+            return message
+        }
+    }
+    /// Command output is resent with every later request, so keep only its start and end.
+    static func clipped(_ output: String, limit: Int = 16_000) -> String {
+        guard output.count > limit else { return output }
+        return output.prefix(limit / 2) + "\n[… \(output.count - limit) characters omitted; use a narrower command to see them …]\n" + output.suffix(limit / 2)
     }
     static func body(provider: Provider, model: String, system: String, history: [[String: Any]], tools: [[String: Any]], cache: Bool = false) -> [String: Any] {
         switch provider {

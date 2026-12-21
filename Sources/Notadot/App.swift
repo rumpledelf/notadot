@@ -21,6 +21,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
     private var allowanceGeneration = 0
     private var lastAllowanceCheck: String?
     private let allowance = label("Allowance unchecked")
+    private let apiUsage = label("")
+    private let apiUsageCard = SurfaceStackView()
+    private var apiUsageTurns: [(turn: String, text: String)] = []
     private var allowanceTimer: Timer?
     private var readingAllowance = false
     private var allowanceHistory = [String]()
@@ -87,6 +90,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
             "secondary": ["usedPercent": 6, "windowDurationMins": 10080, "resetsAt": now + 504000] as [String: Any]
         ])
         allowance.stringValue = "Checked just now"
+        showAPIUsage(APIUsage(input: 36_200, cached: 29_400, output: 412).summary(requests: 3), turn: "preview")
         store.settings.title = "Bottled Fey"
         let demo = Project(name: "Garden project", path: store.directory.appendingPathComponent("garden").path, port: 8117, start: "", url: "http://localhost:8117/garden/")
         store.settings.projects = [demo]
@@ -280,11 +284,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
         for row in [allowanceRows, usageRow] {
             row.widthAnchor.constraint(equalTo: usageCard.widthAnchor, constant: -20).isActive = true
         }
-        let column = NSStackView(views: [notesRow, headRow, add, projectScroll, othersBox, line, usageCard, bottom])
+        apiUsage.maximumNumberOfLines = 0; apiUsage.font = .systemFont(ofSize: 11); apiUsage.textColor = .secondaryLabelColor
+        apiUsageCard.addArrangedSubview(apiUsage)
+        apiUsageCard.orientation = .vertical; apiUsageCard.alignment = .leading
+        apiUsageCard.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+        apiUsageCard.wantsLayer = true; apiUsageCard.layer?.cornerRadius = 10; apiUsageCard.surfaceColor = .controlBackgroundColor
+        apiUsageCard.isHidden = true
+        let column = NSStackView(views: [notesRow, headRow, add, projectScroll, othersBox, line, usageCard, apiUsageCard, bottom])
         column.orientation = .vertical; column.alignment = .leading; column.spacing = 8
         column.edgeInsets = NSEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
         column.setCustomSpacing(16, after: notesRow)
-        for v in [notesRow, headRow, add, projectScroll, othersBox, line, usageCard, bottom] { v.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -20).isActive = true }
+        for v in [notesRow, headRow, add, projectScroll, othersBox, line, usageCard, apiUsageCard, bottom] { v.widthAnchor.constraint(equalTo: column.widthAnchor, constant: -20).isActive = true }
         projectScroll.setContentHuggingPriority(.init(1), for: .vertical)
         pin(column, in: background, inset: 0)
         return background
@@ -528,7 +538,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
             updateControls()
         } catch { showError(error); updateControls() }
     }
+    /// Totals for the latest API turn; hover for earlier turns since connecting.
+    private func showAPIUsage(_ text: String, turn: String) {
+        if apiUsageTurns.last?.turn == turn { apiUsageTurns.removeLast() }
+        apiUsageTurns.append((turn, text)); apiUsageTurns = Array(apiUsageTurns.suffix(20))
+        apiUsage.stringValue = text; apiUsageCard.isHidden = false
+        apiUsageCard.toolTip = apiUsageTurns.reversed().map { $0.text.replacingOccurrences(of: "Latest turn · ", with: "").replacingOccurrences(of: "\n", with: " · ") }.joined(separator: "\n")
+    }
     private func configureAllowance(refresh: Bool) {
+        apiUsageTurns.removeAll(); apiUsageCard.isHidden = true
         allowanceGeneration += 1; readingAllowance = false
         allowanceTimer?.invalidate(); allowanceTimer = nil
         allowanceCard?.isHidden = !store.settings.displaysCodexUsage
@@ -678,6 +696,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextViewDe
             persist(); updateControls(); flushJobNotes()
         case "thread/tokenUsage/updated":
             let usage = p["tokenUsage"] as? [String: Any] ?? [:]
+            if let text = usage["turnSummary"] as? String, let turn = p["turnId"] as? String { showAPIUsage(text, turn: turn) }
             let last = usage["last"] as? [String: Any] ?? [:]
             if let n = last["totalTokens"] as? Int { versionLabel.stringValue = "\(codexVersion) · \(n.formattedCompat) tokens" }
         case "thread/compacted": notesDue = true; status.stringValue = "Compacted · notes reload with your next message"
